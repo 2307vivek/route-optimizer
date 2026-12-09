@@ -1,15 +1,3 @@
-"""Redis-backed storage for computed route plans.
-
-A plan is stored under three keys:
-
-    route:req:{cache_key}   request index -> plan id        (plan TTL)
-    route:plan:{plan_id}    full plan JSON                  (plan TTL)
-    route:meta:{plan_id}    labels + expiry metadata        (plan TTL + grace)
-
-The meta record outlives the plan by a grace period so that an old map link
-can explain that the plan expired instead of returning a bare 404.
-"""
-
 from __future__ import annotations
 
 import json
