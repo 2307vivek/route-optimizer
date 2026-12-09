@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from django.contrib import admin
 
-from routing.models import FuelStation, GeocodeCache, RouteCache
+from routing.models import FuelStation, GeocodeCache
 
 
 @admin.register(FuelStation)
@@ -11,13 +11,6 @@ class FuelStationAdmin(admin.ModelAdmin):
     list_filter = ("state", "geocode_source")
     search_fields = ("name", "city", "opis_id")
     ordering = ("state", "city")
-
-
-@admin.register(RouteCache)
-class RouteCacheAdmin(admin.ModelAdmin):
-    list_display = ("id", "start_label", "finish_label", "distance_miles", "hit_count", "created_at")
-    search_fields = ("start_label", "finish_label", "start_query", "finish_query")
-    readonly_fields = ("plan",)
 
 
 @admin.register(GeocodeCache)

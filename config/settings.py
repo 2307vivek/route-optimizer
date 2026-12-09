@@ -143,8 +143,15 @@ RANGE_MILES = env_int("VEHICLE_RANGE_MILES", 500)
 TANK_GALLONS = RANGE_MILES / MPG
 DEFAULT_CORRIDOR_MILES = env_int("DEFAULT_CORRIDOR_MILES", 10)
 MAX_CORRIDOR_MILES = env_int("MAX_CORRIDOR_MILES", 25)
-ROUTE_CACHE_TTL_DAYS = env_int("ROUTE_CACHE_TTL_DAYS", 30)
 MAX_RESPONSE_GEOMETRY_POINTS = env_int("MAX_RESPONSE_GEOMETRY_POINTS", 4000)
+
+# Route plans live in Redis. Expired plans keep a small meta record for a grace
+# period so old map links can say "expired" instead of returning a plain 404.
+REDIS_URL = os.getenv("REDIS_URL", "redis://127.0.0.1:6379/0")
+REDIS_CONNECT_TIMEOUT_SECONDS = env_int("REDIS_CONNECT_TIMEOUT_SECONDS", 2)
+REDIS_SOCKET_TIMEOUT_SECONDS = env_int("REDIS_SOCKET_TIMEOUT_SECONDS", 5)
+ROUTE_CACHE_TTL_DAYS = env_int("ROUTE_CACHE_TTL_DAYS", 30)
+ROUTE_EXPIRED_GRACE_DAYS = env_int("ROUTE_EXPIRED_GRACE_DAYS", 7)
 # Route is simplified to this many points before the PostGIS line-location step.
 # Higher values are more accurate but make ST_LineLocatePoint slower.
 PROJECTION_MAX_POINTS = env_int("PROJECTION_MAX_POINTS", 4000)

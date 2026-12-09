@@ -10,6 +10,9 @@ psycopg[binary]==3.3.9
 requests==2.34.2
 python-dotenv==1.2.4
 
+# Route plan cache
+redis==8.2.0
+
 # Geospatial / numeric
 numpy==2.5.5
 scipy==1.18.1
@@ -17,3 +20,4 @@ scipy==1.18.1
 # Tests
 pytest==8.4.2
 pytest-django==4.14.0
+fakeredis==2.41.0

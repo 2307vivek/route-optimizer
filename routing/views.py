@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+from datetime import datetime, timezone as dt_timezone
+
 from django.conf import settings
-from django.http import Http404
+from django.http import Http404, HttpResponse
 from django.shortcuts import render
 from django.utils import timezone
 from drf_spectacular.utils import OpenApiResponse, extend_schema, inline_serializer
@@ -9,16 +11,18 @@ from rest_framework import serializers, status
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from routing.models import FuelStation, RouteCache
+from routing.models import FuelStation
 from routing.serializers import (
     ErrorSerializer,
     PlanRequestSerializer,
     PlanResponseSerializer,
 )
+from routing.services import route_store
 from routing.services.geo import LocationError
 from routing.services.optimizer import InfeasibleRoute
 from routing.services.osrm import UpstreamError
 from routing.services.planner import plan_route
+from routing.services.route_store import RouteStoreError
 from routing.services.stations import StationDataMissing
 
 
@@ -41,6 +45,18 @@ def _error(error: str, detail: str, http_status: int) -> Response:
     return Response({"error": error, "detail": detail}, status=http_status)
 
 
+def _display_timestamp(value) -> str:
+    if not value:
+        return "unknown"
+    try:
+        parsed = datetime.fromisoformat(str(value))
+    except (TypeError, ValueError):
+        return str(value)
+    if timezone.is_naive(parsed):
+        parsed = timezone.make_aware(parsed, dt_timezone.utc)
+    return timezone.localtime(parsed).strftime("%Y-%m-%d %H:%M")
+
+
 @extend_schema(
     summary="Plan a US route and its cost-optimal fuel stops",
     description=(
@@ -53,7 +69,10 @@ def _error(error: str, detail: str, http_status: int) -> Response:
         200: PlanResponseSerializer,
         400: OpenApiResponse(ErrorSerializer, "Invalid request or unresolvable location"),
         422: OpenApiResponse(ErrorSerializer, "Route is not drivable with the vehicle range"),
-        503: OpenApiResponse(ErrorSerializer, "Routing provider or station data unavailable"),
+        503: OpenApiResponse(
+            ErrorSerializer,
+            "Routing provider, station data, or the Redis plan store is unavailable",
+        ),
     },
 )
 class PlanView(APIView):
@@ -93,6 +112,8 @@ class PlanView(APIView):
             return _error("station_data_missing", str(exc), status.HTTP_503_SERVICE_UNAVAILABLE)
         except UpstreamError as exc:
             return _error("routing_unavailable", str(exc), status.HTTP_503_SERVICE_UNAVAILABLE)
+        except RouteStoreError as exc:
+            return _error("cache_unavailable", str(exc), status.HTTP_503_SERVICE_UNAVAILABLE)
         except ValueError as exc:
             return _error("invalid_request", str(exc), status.HTTP_400_BAD_REQUEST)
 
@@ -101,44 +122,85 @@ class PlanView(APIView):
 
 @extend_schema(
     summary="Fetch a previously planned route by id",
-    responses={200: PlanResponseSerializer, 404: OpenApiResponse(ErrorSerializer)},
+    responses={
+        200: PlanResponseSerializer,
+        404: OpenApiResponse(ErrorSerializer),
+        410: OpenApiResponse(ErrorSerializer, "The stored plan passed its TTL"),
+        503: OpenApiResponse(ErrorSerializer, "Route plan store unavailable"),
+    },
 )
 class RouteDetailView(APIView):
     authentication_classes: list = []
     permission_classes: list = []
 
     def get(self, request, route_id):
-        cached = RouteCache.objects.filter(pk=route_id).first()
-        if cached is None:
-            return _error("not_found", "No plan with that id.", status.HTTP_404_NOT_FOUND)
-        plan = dict(cached.plan)
-        plan["meta"] = {
-            **plan.get("meta", {}),
-            "processing_ms": 0.0,
-            "cache_hit": True,
-        }
-        return Response(plan)
+        try:
+            plan = route_store.get_plan(route_id)
+            meta = None if plan is not None else route_store.get_meta(route_id)
+        except RouteStoreError as exc:
+            return _error("cache_unavailable", str(exc), status.HTTP_503_SERVICE_UNAVAILABLE)
 
+        if plan is not None:
+            plan = dict(plan)
+            plan["meta"] = {
+                **plan.get("meta", {}),
+                "processing_ms": 0.0,
+                "cache_hit": True,
+            }
+            return Response(plan)
 
-class RouteMapView(APIView):
-    """Interactive Leaflet map for a stored plan (HTML)."""
+        if meta is not None and route_store.meta_is_expired(meta):
+            return Response(
+                {
+                    "error": "plan_expired",
+                    "detail": (
+                        f"This plan expired on {route_store.expiry_label(meta)}. "
+                        "Plan the trip again for a fresh map."
+                    ),
+                    "expires_at": meta.get("expires_at"),
+                    "start_label": meta.get("start_label", ""),
+                    "finish_label": meta.get("finish_label", ""),
+                },
+                status=status.HTTP_410_GONE,
+            )
 
-    authentication_classes: list = []
-    permission_classes: list = []
+        return _error("not_found", "No plan with that id.", status.HTTP_404_NOT_FOUND)
 
 
 def route_map(request, route_id):
     """Render the stored plan as a standalone Leaflet map page."""
-    cached = RouteCache.objects.filter(pk=route_id).first()
-    if cached is None:
+    try:
+        plan = route_store.get_plan(route_id)
+        meta = route_store.get_meta(route_id)
+    except RouteStoreError as exc:
+        return HttpResponse(
+            f"Route plan store unavailable: {exc}",
+            status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content_type="text/plain",
+        )
+
+    if plan is None:
+        if meta is not None and route_store.meta_is_expired(meta):
+            return render(
+                request,
+                "routing/expired.html",
+                {
+                    "start_label": meta.get("start_label") or "This trip",
+                    "finish_label": meta.get("finish_label") or "",
+                    "expires_at": route_store.expiry_label(meta),
+                },
+                status=status.HTTP_410_GONE,
+            )
         raise Http404("No plan with that id.")
+
+    created_at = meta.get("created_at") if meta else plan.get("meta", {}).get("generated_at")
     return render(
         request,
         "routing/map.html",
         {
-            "plan": cached.plan,
-            "plan_id": str(cached.id),
-            "generated_at": timezone.localtime(cached.created_at).strftime("%Y-%m-%d %H:%M"),
+            "plan": plan,
+            "plan_id": str(route_id),
+            "generated_at": _display_timestamp(created_at),
             "range_miles": settings.RANGE_MILES,
             "mpg": settings.MPG,
         },
@@ -156,6 +218,7 @@ def route_map(request, route_id):
                 "routing_provider": serializers.CharField(),
                 "range_miles": serializers.FloatField(),
                 "mpg": serializers.FloatField(),
+                "cache": serializers.CharField(),
             },
         )
     },
@@ -166,12 +229,18 @@ class HealthView(APIView):
 
     def get(self, request):
         stations = FuelStation.objects.count()
+        try:
+            route_store.ping()
+            cache_status = "ok"
+        except RouteStoreError:
+            cache_status = "unavailable"
         return Response(
             {
-                "status": "ok" if stations else "degraded",
+                "status": "ok" if stations and cache_status == "ok" else "degraded",
                 "stations": stations,
                 "routing_provider": settings.OSRM_BASE_URL,
                 "range_miles": settings.RANGE_MILES,
                 "mpg": settings.MPG,
+                "cache": cache_status,
             }
         )

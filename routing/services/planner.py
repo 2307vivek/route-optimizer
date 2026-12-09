@@ -3,13 +3,12 @@ from __future__ import annotations
 import hashlib
 import time
 import uuid
-from datetime import timedelta
 
 from django.conf import settings
-from django.db import IntegrityError
 from django.utils import timezone
 
-from routing.models import FuelStation, RouteCache
+from routing.models import FuelStation
+from routing.services import route_store
 from routing.services.geometry import simplify_coordinates
 from routing.services.geo import ResolvedLocation, resolve_location
 from routing.services.optimizer import plan_fuel
@@ -102,26 +101,33 @@ def plan_route(
         raise ValueError("Start and finish resolve to the same location.")
 
     key = _cache_key(start, finish, corridor, initial_fuel_price)
-    existing_row = RouteCache.objects.filter(cache_key=key).first()
-    if existing_row is not None and not refresh:
-        expires_at = existing_row.created_at + timedelta(days=settings.ROUTE_CACHE_TTL_DAYS)
-        if expires_at > timezone.now():
-            RouteCache.objects.filter(pk=existing_row.pk).update(
-                hit_count=existing_row.hit_count + 1,
-                last_accessed_at=timezone.now(),
-            )
-            plan = dict(existing_row.plan)
-            plan["meta"] = {
-                **plan.get("meta", {}),
-                "cache_hit": True,
-                "processing_ms": round((time.perf_counter() - started) * 1000, 1),
-            }
-            return plan, True
-        existing_row.delete()
-        existing_row = None
 
-    # Reuse the row (and therefore the map URL) when refreshing a stored plan.
-    route_id = existing_row.id if existing_row is not None else uuid.uuid4()
+    reused_id: str | None = None
+    if refresh:
+        # Refresh keeps the same map URL when the request is still indexed.
+        reused_id = route_store.get_plan_id(key)
+    else:
+        indexed_id = route_store.get_plan_id(key)
+        if indexed_id is not None:
+            cached_plan = route_store.get_plan(indexed_id)
+            if cached_plan is not None:
+                cached_plan = dict(cached_plan)
+                cached_plan["meta"] = {
+                    **cached_plan.get("meta", {}),
+                    "cache_hit": True,
+                    "processing_ms": round((time.perf_counter() - started) * 1000, 1),
+                }
+                return cached_plan, True
+            # The index points at a plan that is gone (evicted or expired).
+            route_store.delete_request_index(key)
+
+    if reused_id is not None:
+        try:
+            route_id = uuid.UUID(reused_id)
+        except (TypeError, ValueError):
+            route_id = uuid.uuid4()
+    else:
+        route_id = uuid.uuid4()
 
     station_total = FuelStation.objects.count()
     if not station_total:
@@ -193,42 +199,22 @@ def plan_route(
         },
     }
 
-    payload = {
-        "cache_key": key,
-        "start_query": str(start_query)[:255],
-        "finish_query": str(finish_query)[:255],
-        "start_label": start.label[:255],
-        "finish_label": finish.label[:255],
-        "start_latitude": start.latitude,
-        "start_longitude": start.longitude,
-        "finish_latitude": finish.latitude,
-        "finish_longitude": finish.longitude,
-        "distance_miles": route.distance_miles,
-        "duration_seconds": route.duration_seconds,
-        "corridor_miles": corridor,
-        "plan": plan,
-    }
+    route_store.store_plan(plan, key)
 
-    def apply(target: RouteCache) -> None:
-        for field, value in payload.items():
-            setattr(target, field, value)
-        target.created_at = timezone.now()
-        target.hit_count = 0
+    if not route_store.set_request_index(key, route_id, replace=refresh):
+        # Another request stored the same trip first. Prefer its plan so every
+        # caller sees the same id, and drop the duplicate we just wrote.
+        winner_id = route_store.get_plan_id(key)
+        winner_plan = route_store.get_plan(winner_id) if winner_id else None
+        if winner_plan is not None:
+            route_store.discard_plan(route_id)
+            winner_plan = dict(winner_plan)
+            winner_plan["meta"] = {
+                **winner_plan.get("meta", {}),
+                "cache_hit": True,
+                "processing_ms": round((time.perf_counter() - started) * 1000, 1),
+            }
+            return winner_plan, True
+        route_store.set_request_index(key, route_id, replace=True)
 
-    try:
-        if existing_row is not None:
-            apply(existing_row)
-            existing_row.save()
-        else:
-            RouteCache.objects.create(id=route_id, **payload)
-    except IntegrityError:
-        # A concurrent request stored the same route first; refresh it with
-        # this plan so the returned id and the stored plan stay consistent.
-        rival = RouteCache.objects.filter(cache_key=key).first()
-        if rival is not None:
-            plan["id"] = str(rival.id)
-            plan["route"]["map_url"] = f"/api/v1/routes/{rival.id}/map"
-            plan["meta"]["cache_hit"] = False
-            apply(rival)
-            rival.save()
     return plan, False

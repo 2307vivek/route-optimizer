@@ -7,13 +7,23 @@ route, and returns the **cost-optimal fuel stops** for a vehicle with a
 - Interactive Leaflet map (keyless Esri World Street Map basemap, fully
   configurable)
 - Free, keyless routing via the public OSRM demo server
-- One routing request per unique trip, then served from a PostgreSQL cache
-- Local development only: PostgreSQL, no Docker, no cloud services
+- One routing request per unique trip, then served from a Redis cache
+- Local development only: PostgreSQL + Redis, no Docker, no cloud services
 
 ## Quick start
 
-Prerequisites: Python 3.15+, PostgreSQL 19 with the **PostGIS** extension
-installed, running locally.
+Prerequisites: Python 3.15+, PostgreSQL 19 with the **PostGIS** extension, and
+Redis 7+ (or a compatible server such as Memurai). All running locally.
+
+Redis is used only for computed route plans. The defaults assume it listens at
+`redis://127.0.0.1:6379/0`; override `REDIS_URL` in `.env` if needed. On WSL:
+
+```powershell
+wsl -e sh -lc "sudo service redis-server start"
+```
+
+Then confirm it answers with `wsl redis-cli ping` (or `redis-cli ping` on a
+native install).
 
 ```powershell
 # 1. Create the database role and database, then enable PostGIS (run once)
@@ -124,7 +134,10 @@ Responses:
 | 200 | Plan returned (`X-Cache: HIT` or `MISS`) |
 | 400 | Invalid request or a location outside the USA |
 | 422 | No station coverage within the 500-mile range (response includes the gap) |
-| 503 | OSRM or the station database is unavailable |
+| 503 | OSRM, the station database, or the Redis plan store is unavailable |
+
+A stored plan that has passed its 30-day TTL returns `410 plan_expired` for a
+7-day grace period (configurable), then a plain `404`.
 
 ### Other endpoints
 
@@ -146,8 +159,10 @@ Responses:
    for free-form addresses; results are stored in `GeocodeCache`.
 2. **Route once.** A single OSRM `/route/v1/driving` request returns the full
    GeoJSON geometry, distance and duration. Transient failures get one retry.
-   Identical start/finish/options requests are served from `RouteCache` for 30
-   days.
+   Identical start/finish/options requests are served from Redis for 30 days.
+   Each plan is stored under `route:plan:{id}`, indexed by request hash at
+   `route:req:{cache_key}`, with a small `route:meta:{id}` record that survives
+   for another 7 days so expired links can explain themselves.
 3. **Project stations onto the route.** Stations are stored in PostgreSQL as
    PostGIS `geography(Point, 4326)` values with a GiST index. One indexed query
    filters stations with `ST_DWithin` (default 10-mile corridor) and returns
@@ -164,12 +179,12 @@ Responses:
    test suite.
 5. **Render.** The API returns a simplified GeoJSON LineString (hard-capped at
    4,000 points), numbered stop metadata, and a URL to the Leaflet map. The map
-   page reads the stored plan server-side and draws the route, start/finish and
+   page reads the stored plan from Redis and draws the route, start/finish and
    numbered stop markers.
 
 Complexity per uncached request: one OSRM call, one indexed PostGIS corridor
 query, and `O(K)` optimization over the `K` candidate stations in the corridor.
-A cached request is a single row lookup.
+A cached request is a single Redis lookup.
 
 ## Data pipeline
 
@@ -213,6 +228,11 @@ GeoNames, 12 curated), prices from $2.687 to $6.399/gal.
   the exact gap instead of inventing stations.
 - The public OSRM demo server is rate-limited and not an SLA-backed service.
   Plans are cached aggressively; retries are limited to one transient failure.
+- **Plans are ephemeral.** Redis is the only store for route plans. A Redis
+  restart, eviction, or `FLUSHDB` drops cached plans, so old
+  `/api/v1/routes/{id}/` links return 404. Plans are recomputed on demand; there
+  is no database backup of them. An expired plan explains itself for a 7-day
+  grace period (`ROUTE_EXPIRED_GRACE_DAYS`), then becomes a 404.
 - **Basemap tiles:** `tile.openstreetmap.org` sometimes blocks apps it considers
   non-compliant (the browser shows "Access blocked"), and CARTO's public basemap
   now requires an API key. The default is Esri's keyless World Street Map with
@@ -227,23 +247,23 @@ GeoNames, 12 curated), prices from $2.687 to $6.399/gal.
 .\.venv\Scripts\python.exe -m pytest
 ```
 
-24 tests cover:
+27 tests cover:
 
 - Greedy optimizer vs. an independent `scipy.optimize.linprog` reference on
   hundreds of random routes, infeasibility gaps, and full-tank edge cases.
 - Route projection, corridor filtering, ordering and 1-mile dedupe.
 - Offline location resolution (city/state, full state names, ZIP, coordinates,
   out-of-US rejection).
-- API happy path with a mocked OSRM route, response caching (one upstream call
-  for two identical requests), infeasible routes, invalid locations, the map
-  page and health endpoint.
+- API happy path with a mocked OSRM route, Redis response caching (one upstream
+  call for two identical requests), plan/meta TTLs, expired-plan 410 responses,
+  infeasible routes, invalid locations, the map page and health endpoint.
 
 ## Layout
 
 ```
 config/                 Django project + environment-driven settings
 routing/
-  models.py             FuelStation, RouteCache, GeocodeCache
+  models.py             FuelStation, GeocodeCache
   serializers.py        Request/response schemas
   views.py              Plan API, stored plan, Leaflet map, demo, health
   services/
@@ -252,11 +272,12 @@ routing/
     projection.py       PostGIS station-to-route projection
     optimizer.py        Cost-optimal fuel plan
     planner.py          Orchestration + cache
+    route_store.py      Redis plan storage + expired-plan metadata
     stations.py         PostGIS station model + origin price query
   management/commands/import_stations.py
   tests/                pytest suite
 scripts/build_station_data.py
-templates/routing/      Demo and full-screen map pages
+templates/routing/      Demo, full-screen map and expired-plan pages
 static/routing/map.js   Shared Leaflet rendering
 data/                   Committed station/place/ZIP fixtures
 ```

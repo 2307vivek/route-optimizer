@@ -28,9 +28,10 @@ django.setup()
 import numpy as np  # noqa: E402
 from scipy.optimize import linprog  # noqa: E402
 
-from routing.models import RouteCache  # noqa: E402
+from routing.services import route_store  # noqa: E402
 from routing.services.optimizer import plan_fuel  # noqa: E402
 from routing.services.projection import project_stations  # noqa: E402
+from routing.services.route_store import RouteStoreError  # noqa: E402
 
 
 @dataclass
@@ -190,10 +191,13 @@ def main() -> int:
     parser.add_argument("--refetch", action="store_true", help="Re-request the route from OSRM.")
     args = parser.parse_args()
 
-    row = RouteCache.objects.filter(pk=args.route_id).first()
-    if row is None:
-        parser.error(f"No stored plan with id {args.route_id}")
-    plan = row.plan
+    try:
+        plan = route_store.get_plan(args.route_id)
+    except RouteStoreError as exc:
+        parser.error(str(exc))
+    if plan is None:
+        parser.error(f"No stored plan with id {args.route_id} (it may have expired)")
+    plan_id = plan.get("id", args.route_id)
     fuel = plan["fuel"]
     assumptions = fuel["assumptions"]
     mpg = float(assumptions["mpg"])
@@ -201,7 +205,7 @@ def main() -> int:
     initial = float(assumptions["initial_fuel_gallons"])
 
     print(
-        f"Plan {row.id}\n{plan['resolved']['start']['label']} -> "
+        f"Plan {plan_id}\n{plan['resolved']['start']['label']} -> "
         f"{plan['resolved']['finish']['label']}\n"
         f"{plan['route']['distance_miles']} mi, corridor {plan['meta']['corridor_miles']} mi, "
         f"{len(fuel['stops'])} purchases, ${fuel['total_purchases_cost']:.2f} at stops\n"

@@ -7,7 +7,9 @@ import pytest
 from rest_framework.test import APIClient
 
 from routing.models import FuelStation
+from routing.services import route_store
 from routing.services.osrm import RouteResult
+from routing.services.route_store import RouteStoreError
 
 
 def build_route(start=(-118.0, 34.0), finish=(-100.0, 34.0), distance_miles=1000.0):
@@ -192,3 +194,103 @@ def test_demo_page_and_health(client):
 def test_missing_cache_entry_returns_404(client):
     response = client.get("/api/v1/routes/00000000-0000-0000-0000-000000000000/")
     assert response.status_code == 404
+
+
+@pytest.mark.django_db
+def test_expired_plan_returns_gone_page_and_json(client, route_mock, fake_route_store):
+    make_station(1, -113.5, 4.5)
+    make_station(2, -109.0, 3.0)
+    make_station(3, -104.5, 3.5)
+
+    created = client.post(
+        "/api/v1/plan/",
+        {"start": "34.0,-118.0", "finish": "34.0,-100.0"},
+        format="json",
+    )
+    assert created.status_code == 200
+    route_id = created.json()["id"]
+
+    # Simulate the plan TTL elapsing while the meta/tombstone record remains.
+    meta = json.loads(fake_route_store.get(route_store.meta_key(route_id)))
+    meta["expires_at"] = "2000-01-01T00:00:00+00:00"
+    fake_route_store.set(route_store.meta_key(route_id), json.dumps(meta))
+    fake_route_store.delete(route_store.plan_key(route_id))
+
+    detail = client.get(f"/api/v1/routes/{route_id}/")
+    assert detail.status_code == 410
+    assert detail.json()["error"] == "plan_expired"
+    assert detail.json()["expires_at"]
+
+    page = client.get(f"/api/v1/routes/{route_id}/map")
+    assert page.status_code == 410
+    assert b"expired" in page.content.lower()
+    assert b"Plan this trip again" in page.content
+
+    # After the grace window even the meta record is gone: plain 404.
+    fake_route_store.delete(route_store.meta_key(route_id))
+    assert client.get(f"/api/v1/routes/{route_id}/").status_code == 404
+    assert client.get(f"/api/v1/routes/{route_id}/map").status_code == 404
+
+
+@pytest.mark.django_db
+def test_plan_keys_have_expected_ttls_and_metadata(client, route_mock, fake_route_store):
+    make_station(1, -113.5, 4.5)
+    make_station(2, -109.0, 3.0)
+    make_station(3, -104.5, 3.5)
+
+    response = client.post(
+        "/api/v1/plan/",
+        {"start": "34.0,-118.0", "finish": "34.0,-100.0"},
+        format="json",
+    )
+    assert response.status_code == 200
+    body = response.json()
+    route_id = body["id"]
+
+    plan_ttl = fake_route_store.ttl(route_store.plan_key(route_id))
+    request_key = fake_route_store.keys("route:req:*")
+    assert len(request_key) == 1
+    request_ttl = fake_route_store.ttl(request_key[0])
+    meta_ttl = fake_route_store.ttl(route_store.meta_key(route_id))
+
+    assert 0 < plan_ttl <= 30 * 86400
+    assert 0 < request_ttl <= 30 * 86400
+    assert plan_ttl < meta_ttl <= 37 * 86400 + 5
+
+    meta = json.loads(fake_route_store.get(route_store.meta_key(route_id)))
+    assert meta["start_label"]
+    assert meta["finish_label"]
+    assert meta["expires_at"] == body["meta"]["expires_at"]
+    assert "hit_count" not in meta
+    assert body["meta"].get("hit_count") is None
+
+    # A cache hit must not extend the plan's fixed expiry window.
+    again = client.post(
+        "/api/v1/plan/",
+        {"start": "34.0,-118.0", "finish": "34.0,-100.0"},
+        format="json",
+    )
+    assert again.status_code == 200
+    assert again["X-Cache"] == "HIT"
+    assert fake_route_store.ttl(route_store.plan_key(route_id)) <= plan_ttl
+
+
+@pytest.mark.django_db
+def test_redis_unavailable_returns_503(client, monkeypatch):
+    def unavailable(*args, **kwargs):
+        raise RouteStoreError("Redis route plan store is unavailable")
+
+    monkeypatch.setattr(route_store, "get_plan_id", unavailable)
+
+    response = client.post(
+        "/api/v1/plan/",
+        {"start": "34.0,-118.0", "finish": "34.0,-100.0"},
+        format="json",
+    )
+    assert response.status_code == 503
+    assert response.json()["error"] == "cache_unavailable"
+
+    monkeypatch.setattr(route_store, "get_plan", unavailable)
+    detail = client.get("/api/v1/routes/00000000-0000-0000-0000-000000000000/")
+    assert detail.status_code == 503
+    assert detail.json()["error"] == "cache_unavailable"

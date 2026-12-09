@@ -1,0 +1,25 @@
+{% extends "routing/base.html" %}
+
+{% block title %}Plan expired · US Route Fuel Optimizer{% endblock %}
+
+{% block content %}
+<section class="panel" style="max-width:680px;margin:48px auto;text-align:center">
+  <h2 style="margin:0 0 10px;font-size:20px">This route plan has expired</h2>
+  <p class="muted" style="margin:0 0 18px">
+    {{ start_label }}{% if finish_label %} → {{ finish_label }}{% endif %}
+  </p>
+  <p style="margin:0 0 8px">
+    Cached plans are kept for a limited time to avoid repeating routing requests.
+    This one expired on {{ expires_at }}.
+  </p>
+  <p class="muted" style="font-size:13px;margin:0 0 22px">
+    Plan the trip again to generate a fresh route, map and fuel-stop list.
+  </p>
+  <p>
+    <a href="{% url 'routing:demo' %}" role="button"
+       style="display:inline-block;padding:11px 18px;border-radius:9px;background:linear-gradient(180deg,#5d97ff,#3a74e8);color:#fff;text-decoration:none;font-weight:600">
+      Plan this trip again →
+    </a>
+  </p>
+</section>
+{% endblock %}

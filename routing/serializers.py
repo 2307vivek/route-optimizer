@@ -166,6 +166,7 @@ class PlanMetaSerializer(serializers.Serializer):
     cache_hit = serializers.BooleanField()
     processing_ms = serializers.FloatField()
     upstream_ms = serializers.FloatField(required=False)
+    expires_at = serializers.CharField(required=False)
 
 
 class PlanResponseSerializer(serializers.Serializer):
