@@ -1,0 +1,177 @@
+from __future__ import annotations
+
+from django.conf import settings
+from django.http import Http404
+from django.shortcuts import render
+from django.utils import timezone
+from drf_spectacular.utils import OpenApiResponse, extend_schema, inline_serializer
+from rest_framework import serializers, status
+from rest_framework.response import Response
+from rest_framework.views import APIView
+
+from routing.models import FuelStation, RouteCache
+from routing.serializers import (
+    ErrorSerializer,
+    PlanRequestSerializer,
+    PlanResponseSerializer,
+)
+from routing.services.geo import LocationError
+from routing.services.optimizer import InfeasibleRoute
+from routing.services.osrm import UpstreamError
+from routing.services.planner import plan_route
+from routing.services.stations import StationDataMissing
+
+
+def demo(request):
+    """Server-rendered demo page. The map itself is drawn by Leaflet."""
+    return render(
+        request,
+        "routing/demo.html",
+        {
+            "default_corridor": settings.DEFAULT_CORRIDOR_MILES,
+            "max_corridor": settings.MAX_CORRIDOR_MILES,
+            "range_miles": settings.RANGE_MILES,
+            "mpg": settings.MPG,
+            "station_count": FuelStation.objects.count(),
+        },
+    )
+
+
+def _error(error: str, detail: str, http_status: int) -> Response:
+    return Response({"error": error, "detail": detail}, status=http_status)
+
+
+@extend_schema(
+    summary="Plan a US route and its cost-optimal fuel stops",
+    description=(
+        "Resolves both locations to coordinates, requests the driving route once "
+        "from OSRM, projects nearby fuel stations onto the route, and returns the "
+        "minimum-cost refuelling plan for a vehicle with a 500-mile range at 10 mpg."
+    ),
+    request=PlanRequestSerializer,
+    responses={
+        200: PlanResponseSerializer,
+        400: OpenApiResponse(ErrorSerializer, "Invalid request or unresolvable location"),
+        422: OpenApiResponse(ErrorSerializer, "Route is not drivable with the vehicle range"),
+        503: OpenApiResponse(ErrorSerializer, "Routing provider or station data unavailable"),
+    },
+)
+class PlanView(APIView):
+    authentication_classes: list = []
+    permission_classes: list = []
+
+    def post(self, request):
+        serializer = PlanRequestSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+
+        try:
+            plan, cache_hit = plan_route(
+                data["start"],
+                data["finish"],
+                corridor_miles=data.get("corridor_miles"),
+                initial_fuel_price=data.get("initial_fuel_price"),
+                refresh=data.get("refresh", False),
+            )
+        except LocationError as exc:
+            return _error("invalid_location", str(exc), status.HTTP_400_BAD_REQUEST)
+        except InfeasibleRoute as exc:
+            return Response(
+                {
+                    "error": "infeasible_route",
+                    "detail": str(exc),
+                    "gap": {
+                        "from_mile": exc.from_mile,
+                        "to_mile": exc.to_mile,
+                        "gap_miles": exc.gap_miles,
+                        "range_miles": exc.range_miles,
+                    },
+                },
+                status=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            )
+        except StationDataMissing as exc:
+            return _error("station_data_missing", str(exc), status.HTTP_503_SERVICE_UNAVAILABLE)
+        except UpstreamError as exc:
+            return _error("routing_unavailable", str(exc), status.HTTP_503_SERVICE_UNAVAILABLE)
+        except ValueError as exc:
+            return _error("invalid_request", str(exc), status.HTTP_400_BAD_REQUEST)
+
+        return Response(plan, status=status.HTTP_200_OK, headers={"X-Cache": "HIT" if cache_hit else "MISS"})
+
+
+@extend_schema(
+    summary="Fetch a previously planned route by id",
+    responses={200: PlanResponseSerializer, 404: OpenApiResponse(ErrorSerializer)},
+)
+class RouteDetailView(APIView):
+    authentication_classes: list = []
+    permission_classes: list = []
+
+    def get(self, request, route_id):
+        cached = RouteCache.objects.filter(pk=route_id).first()
+        if cached is None:
+            return _error("not_found", "No plan with that id.", status.HTTP_404_NOT_FOUND)
+        plan = dict(cached.plan)
+        plan["meta"] = {
+            **plan.get("meta", {}),
+            "processing_ms": 0.0,
+            "cache_hit": True,
+        }
+        return Response(plan)
+
+
+class RouteMapView(APIView):
+    """Interactive Leaflet map for a stored plan (HTML)."""
+
+    authentication_classes: list = []
+    permission_classes: list = []
+
+
+def route_map(request, route_id):
+    """Render the stored plan as a standalone Leaflet map page."""
+    cached = RouteCache.objects.filter(pk=route_id).first()
+    if cached is None:
+        raise Http404("No plan with that id.")
+    return render(
+        request,
+        "routing/map.html",
+        {
+            "plan": cached.plan,
+            "plan_id": str(cached.id),
+            "generated_at": timezone.localtime(cached.created_at).strftime("%Y-%m-%d %H:%M"),
+            "range_miles": settings.RANGE_MILES,
+            "mpg": settings.MPG,
+        },
+    )
+
+
+@extend_schema(
+    summary="Health check",
+    responses={
+        200: inline_serializer(
+            "HealthResponse",
+            {
+                "status": serializers.CharField(),
+                "stations": serializers.IntegerField(),
+                "routing_provider": serializers.CharField(),
+                "range_miles": serializers.FloatField(),
+                "mpg": serializers.FloatField(),
+            },
+        )
+    },
+)
+class HealthView(APIView):
+    authentication_classes: list = []
+    permission_classes: list = []
+
+    def get(self, request):
+        stations = FuelStation.objects.count()
+        return Response(
+            {
+                "status": "ok" if stations else "degraded",
+                "stations": stations,
+                "routing_provider": settings.OSRM_BASE_URL,
+                "range_miles": settings.RANGE_MILES,
+                "mpg": settings.MPG,
+            }
+        )

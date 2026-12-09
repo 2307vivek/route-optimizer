@@ -1,0 +1,256 @@
+{% extends "routing/base.html" %}
+{% load static %}
+
+{% block title %}Plan a route · US Route Fuel Optimizer{% endblock %}
+
+{% block content %}
+<div class="grid">
+  <section class="panel">
+    <h2 style="margin:0 0 4px;font-size:17px">Plan a trip</h2>
+    <p class="muted" style="margin:0 0 16px;font-size:13px">
+      Vehicle: {{ range_miles }}-mile range at {{ mpg }} mpg ({{ range_miles|floatformat:0 }} miles per full tank).
+      Stations: {{ station_count }} US truck stops.
+    </p>
+
+    <form id="plan-form" autocomplete="off">
+      <label for="start">Start (US city, ZIP or lat,lon)</label>
+      <input id="start" name="start" type="text" list="places" value="Los Angeles, CA" required>
+
+      <label for="finish">Finish (US city, ZIP or lat,lon)</label>
+      <input id="finish" name="finish" type="text" list="places" value="New York, NY" required>
+
+      <datalist id="places">
+        <option value="Los Angeles, CA"></option>
+        <option value="New York, NY"></option>
+        <option value="Chicago, IL"></option>
+        <option value="Houston, TX"></option>
+        <option value="Seattle, WA"></option>
+        <option value="Miami, FL"></option>
+        <option value="Denver, CO"></option>
+        <option value="Boston, MA"></option>
+        <option value="Atlanta, GA"></option>
+        <option value="Phoenix, AZ"></option>
+        <option value="Dallas, TX"></option>
+        <option value="San Francisco, CA"></option>
+      </datalist>
+
+      <div class="row">
+        <div>
+          <label for="corridor">Station corridor (mi)</label>
+          <input id="corridor" name="corridor" type="number" min="1" max="{{ max_corridor }}"
+                 step="1" value="{{ default_corridor }}">
+        </div>
+        <div>
+          <label for="initial_price">Initial tank $/gal <span class="muted">(optional)</span></label>
+          <input id="initial_price" name="initial_price" type="number" min="0.5" max="20"
+                 step="0.001" placeholder="auto estimate">
+        </div>
+      </div>
+
+      <button id="submit" type="submit">Plan cheapest fuel stops</button>
+      <div class="hint">One routing request per unique trip; repeats are served from cache.</div>
+      <div class="error" id="error"></div>
+    </form>
+  </section>
+
+  <section class="panel" id="result-panel">
+    <div id="empty-state">
+      <h2 style="margin:0 0 6px;font-size:17px">No trip planned yet</h2>
+      <p class="muted" style="margin:0">
+        Submit the form to see the driving route, the recommended fuel stops and the
+        total fuel spend. The route is drawn with Leaflet on a keyless Esri
+        World Street Map basemap.
+      </p>
+      <div class="map-box" id="map"></div>
+    </div>
+
+    <div id="result" style="display:none">
+      <div style="display:flex;justify-content:space-between;align-items:baseline;gap:12px;flex-wrap:wrap">
+        <h2 style="margin:0;font-size:17px" id="result-title">Trip</h2>
+        <span class="pill" id="meta-pill"></span>
+      </div>
+
+      <div class="metrics" style="margin-top:14px">
+        <div class="metric">
+          <div class="k">Fuel spend at stops</div>
+          <div class="v" id="m-cost">--</div>
+          <div class="s" id="m-gallons">-- gal purchased</div>
+        </div>
+        <div class="metric">
+          <div class="k">Route</div>
+          <div class="v" id="m-distance">--</div>
+          <div class="s" id="m-duration">--</div>
+        </div>
+        <div class="metric">
+          <div class="k">Fuel stops</div>
+          <div class="v" id="m-stops">--</div>
+          <div class="s" id="m-leftover">--</div>
+        </div>
+      </div>
+
+      <div class="map-box" id="map-result"></div>
+
+      <p class="muted" style="margin:14px 0 0;font-size:13px" id="initial-note"></p>
+      <p style="margin:8px 0 0;font-size:13px">
+        <a id="map-link" href="#" target="_blank" rel="noopener">Open the full-screen map ↗</a>
+      </p>
+
+      <div style="overflow-x:auto">
+        <table>
+          <thead>
+            <tr>
+              <th>#</th>
+              <th>Station</th>
+              <th>Mile</th>
+              <th class="num">Price</th>
+              <th class="num">Gallons</th>
+              <th class="num">Cost</th>
+              <th class="num">Range after</th>
+            </tr>
+          </thead>
+          <tbody id="stops-body"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+</div>
+{% endblock %}
+
+{% block extra_scripts %}
+<script src="{% static 'routing/map.js' %}"></script>
+<script>
+(function () {
+  "use strict";
+  var form = document.getElementById("plan-form");
+  var button = document.getElementById("submit");
+  var errorBox = document.getElementById("error");
+  var emptyState = document.getElementById("empty-state");
+  var result = document.getElementById("result");
+
+  function fmtMoney(v) {
+    var n = Number(v);
+    return isFinite(n) ? "$" + n.toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2}) : "--";
+  }
+  function fmtNum(v, d) {
+    var n = Number(v);
+    return isFinite(n) ? n.toLocaleString(undefined, {minimumFractionDigits: d || 0, maximumFractionDigits: d || 0}) : "--";
+  }
+  function text(id, value) { document.getElementById(id).textContent = value; }
+
+  function showError(message) {
+    errorBox.textContent = message;
+    errorBox.classList.add("show");
+  }
+
+  form.addEventListener("submit", function (event) {
+    event.preventDefault();
+    errorBox.classList.remove("show");
+    button.disabled = true;
+    button.textContent = "Planning…";
+
+    var payload = {
+      start: document.getElementById("start").value.trim(),
+      finish: document.getElementById("finish").value.trim(),
+      corridor_miles: Number(document.getElementById("corridor").value) || undefined
+    };
+    var initial = document.getElementById("initial_price").value.trim();
+    if (initial) { payload.initial_fuel_price = Number(initial); }
+
+    fetch("/api/v1/plan/", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify(payload)
+    })
+      .then(function (response) {
+        return response.json().then(function (body) { return {ok: response.ok, body: body}; });
+      })
+      .then(function (outcome) {
+        if (!outcome.ok) {
+          var detail = outcome.body && outcome.body.detail ? outcome.body.detail : "Request failed.";
+          showError(detail);
+          return;
+        }
+        render(outcome.body);
+      })
+      .catch(function (err) {
+        showError("Network error: " + err.message);
+      })
+      .finally(function () {
+        button.disabled = false;
+        button.textContent = "Plan cheapest fuel stops";
+      });
+  });
+
+  function render(plan) {
+    emptyState.style.display = "none";
+    result.style.display = "block";
+
+    var fuel = plan.fuel;
+    var route = plan.route;
+    var stops = fuel.stops || [];
+
+    document.getElementById("result-title").textContent =
+      plan.resolved.start.label + " → " + plan.resolved.finish.label;
+    document.getElementById("meta-pill").textContent =
+      plan.meta.cache_hit ? "cached plan" : "fresh plan · " + fmtNum(plan.meta.processing_ms, 0) + " ms";
+
+    text("m-cost", fmtMoney(fuel.total_purchases_cost));
+    text("m-gallons", fmtNum(fuel.total_purchases_gallons, 2) + " gal purchased");
+    text("m-distance", fmtNum(route.distance_miles, 0) + " mi");
+    text("m-duration", fmtNum(route.duration_hours, 1) + " h driving");
+    text("m-stops", String(stops.length));
+    text("m-leftover", fmtNum(fuel.leftover_gallons, 1) + " gal left in tank");
+
+    if (fuel.estimated_origin_price_per_gallon != null) {
+      var origin = fuel.estimated_origin_station;
+      var where = origin
+        ? " (" + origin.name + ", " + origin.city + ", " + origin.state +
+          (origin.distance_from_origin_miles != null ? " · " + fmtNum(origin.distance_from_origin_miles, 0) + " mi from start" : "") + ")"
+        : "";
+      text("initial-note",
+        "Initial full tank assumed at " + fmtMoney(fuel.initial_tank_cost_estimate) +
+        " using " + fmtMoney(fuel.estimated_origin_price_per_gallon) + "/gal" + where +
+        ". Including it, the trip totals " + fmtMoney(fuel.total_cost_including_initial_estimate) + ".");
+    } else {
+      text("initial-note", "The vehicle starts with a full tank; the headline total covers fuel bought along the route.");
+    }
+
+    document.getElementById("map-link").href = route.map_url;
+
+    var body = document.getElementById("stops-body");
+    body.textContent = "";
+    if (!stops.length) {
+      var row = document.createElement("tr");
+      var cell = document.createElement("td");
+      cell.colSpan = 7;
+      cell.className = "muted";
+      cell.textContent = "No fuel purchase needed for this trip.";
+      row.appendChild(cell);
+      body.appendChild(row);
+    }
+    stops.forEach(function (stop) {
+      var station = stop.station || {};
+      var row = document.createElement("tr");
+      var values = [
+        "#" + stop.sequence,
+        station.name + " — " + station.city + ", " + station.state,
+        fmtNum(stop.mile, 0),
+        fmtMoney(stop.price_per_gallon),
+        fmtNum(stop.gallons, 2),
+        fmtMoney(stop.cost),
+        fmtNum(stop.range_after_miles, 0) + " mi"
+      ];
+      values.forEach(function (value, index) {
+        var cell = document.createElement("td");
+        cell.textContent = value;
+        if (index >= 3) { cell.className = "num"; }
+        row.appendChild(cell);
+      });
+      body.appendChild(row);
+    });
+
+    window.RouteMap.draw("map-result", plan);
+  }
+})();
+</script>
+{% endblock %}

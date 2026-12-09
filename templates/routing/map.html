@@ -1,0 +1,99 @@
+{% extends "routing/base.html" %}
+{% load static %}
+
+{% block title %}Route map · US Route Fuel Optimizer{% endblock %}
+
+{% block extra_head %}
+<style>
+  main { max-width: none; padding: 18px; }
+  .map-layout { display: grid; grid-template-columns: 400px 1fr; gap: 18px; height: calc(100vh - 120px); min-height: 560px; }
+  @media (max-width: 980px) { .map-layout { grid-template-columns: 1fr; height: auto; } #map { height: 60vh; } }
+  .side { overflow: auto; }
+  #map { height: 100%; min-height: 420px; }
+  .side h2 { margin: 0 0 4px; font-size: 17px; }
+  .side .sub { color: var(--muted); font-size: 13px; margin-bottom: 14px; }
+  .side table { margin-top: 10px; }
+  .mini { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 12px 0; }
+  .mini .metric .v { font-size: 18px; }
+</style>
+{% endblock %}
+
+{% block content %}
+<div class="map-layout">
+  <section class="panel side">
+    <h2>{{ plan.resolved.start.label }} → {{ plan.resolved.finish.label }}</h2>
+    <div class="sub">
+      Generated {{ generated_at }} · {{ plan.route.distance_miles|floatformat:0 }} mi ·
+      {{ plan.route.duration_hours|floatformat:1 }} h drive
+    </div>
+
+    <div class="mini">
+      <div class="metric">
+        <div class="k">Fuel spend</div>
+        <div class="v">${{ plan.fuel.total_purchases_cost|floatformat:2 }}</div>
+        <div class="s">{{ plan.fuel.total_purchases_gallons|floatformat:2 }} gal</div>
+      </div>
+      <div class="metric">
+        <div class="k">Stops</div>
+        <div class="v">{{ plan.fuel.stops|length }}</div>
+        <div class="s">{{ plan.fuel.leftover_gallons|floatformat:1 }} gal left</div>
+      </div>
+    </div>
+
+    <p class="muted" style="font-size:13px;margin:0">
+      {{ range_miles }}-mile range at {{ mpg }} mpg. Marker numbers match the table below.
+      Prices are from the supplied OPIS dataset; stations are placed at city centroids.
+    </p>
+
+    <div style="overflow-x:auto">
+      <table>
+        <thead>
+          <tr>
+            <th>#</th>
+            <th>Station</th>
+            <th class="num">$/gal</th>
+            <th class="num">Gal</th>
+            <th class="num">Cost</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for stop in plan.fuel.stops %}
+          <tr>
+            <td>{{ stop.sequence }}</td>
+            <td>
+              {{ stop.station.name }}<br>
+              <span class="muted" style="font-size:12px">
+                {{ stop.station.city }}, {{ stop.station.state }} · mile {{ stop.mile|floatformat:0 }}
+              </span>
+            </td>
+            <td class="num">${{ stop.price_per_gallon|floatformat:3 }}</td>
+            <td class="num">{{ stop.gallons|floatformat:2 }}</td>
+            <td class="num">${{ stop.cost|floatformat:2 }}</td>
+          </tr>
+          {% empty %}
+          <tr><td colspan="5" class="muted">No fuel purchase needed for this trip.</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+
+    <p style="font-size:13px;margin-top:16px">
+      <a href="{% url 'routing:demo' %}">← Plan another trip</a>
+    </p>
+  </section>
+
+  <div id="map"></div>
+</div>
+
+{{ plan|json_script:"plan-data" }}
+{% endblock %}
+
+{% block extra_scripts %}
+<script src="{% static 'routing/map.js' %}"></script>
+<script>
+  (function () {
+    var plan = JSON.parse(document.getElementById("plan-data").textContent);
+    window.RouteMap.draw("map", plan);
+  })();
+</script>
+{% endblock %}

@@ -1,0 +1,121 @@
+{% load static %}<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}US Route Fuel Optimizer{% endblock %}</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+        integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="">
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+          integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
+  <style>
+    :root {
+      --bg: #0b1220;
+      --panel: #111c31;
+      --panel-2: #17253f;
+      --line: #24365a;
+      --text: #e8eefb;
+      --muted: #93a4c3;
+      --accent: #4f8cff;
+      --accent-2: #22c55e;
+      --warn: #f59e0b;
+      --danger: #ef4444;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: radial-gradient(circle at 20% -10%, #1b2d4f 0, var(--bg) 45%);
+      color: var(--text);
+      font: 15px/1.5 "Segoe UI", system-ui, -apple-system, sans-serif;
+      min-height: 100vh;
+    }
+    a { color: var(--accent); }
+    header.site {
+      display: flex; align-items: center; justify-content: space-between;
+      gap: 16px; padding: 18px 28px; border-bottom: 1px solid var(--line);
+      background: rgba(9, 15, 28, 0.75); backdrop-filter: blur(6px);
+      position: sticky; top: 0; z-index: 900;
+    }
+    header.site h1 { font-size: 18px; margin: 0; letter-spacing: 0.2px; }
+    header.site .tag { color: var(--muted); font-size: 13px; }
+    header.site nav a { margin-left: 16px; font-size: 14px; text-decoration: none; }
+    main { padding: 28px; max-width: 1280px; margin: 0 auto; }
+    .panel {
+      background: linear-gradient(180deg, var(--panel), var(--panel-2));
+      border: 1px solid var(--line); border-radius: 14px; padding: 20px;
+      box-shadow: 0 18px 40px rgba(0, 0, 0, 0.35);
+    }
+    .grid { display: grid; grid-template-columns: 360px 1fr; gap: 20px; align-items: start; }
+    @media (max-width: 900px) { .grid { grid-template-columns: 1fr; } main { padding: 16px; } }
+    label { display: block; font-size: 13px; color: var(--muted); margin: 14px 0 6px; }
+    label:first-of-type { margin-top: 0; }
+    input[type=text], input[type=number], select {
+      width: 100%; padding: 11px 12px; border-radius: 9px;
+      border: 1px solid var(--line); background: #0d1729; color: var(--text);
+      font: inherit; outline: none;
+    }
+    input:focus, select:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(79, 140, 255, 0.18); }
+    .row { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+    button {
+      width: 100%; margin-top: 18px; padding: 12px 16px; border: 0; border-radius: 9px;
+      background: linear-gradient(180deg, #5d97ff, #3a74e8); color: white;
+      font: 600 15px/1 inherit; cursor: pointer;
+    }
+    button:disabled { opacity: 0.55; cursor: progress; }
+    .hint { color: var(--muted); font-size: 12px; margin-top: 10px; }
+    .error {
+      margin-top: 14px; padding: 12px 14px; border-radius: 9px; font-size: 14px;
+      background: rgba(239, 68, 68, 0.12); border: 1px solid rgba(239, 68, 68, 0.45);
+      color: #ffd7d7; display: none;
+    }
+    .error.show { display: block; }
+    .metrics { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+    .metric { background: #0d1729; border: 1px solid var(--line); border-radius: 11px; padding: 12px 14px; }
+    .metric .k { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.06em; }
+    .metric .v { font-size: 22px; font-weight: 650; margin-top: 2px; }
+    .metric .s { font-size: 12px; color: var(--muted); }
+    #map, .map-box { height: 460px; border-radius: 12px; border: 1px solid var(--line); overflow: hidden; }
+    .map-box { margin-top: 18px; }
+    table { width: 100%; border-collapse: collapse; margin-top: 16px; font-size: 14px; }
+    th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--line); }
+    th { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: 0.05em; }
+    tr:hover td { background: rgba(79, 140, 255, 0.06); }
+    .num { text-align: right; font-variant-numeric: tabular-nums; }
+    .pill {
+      display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 12px;
+      border: 1px solid var(--line); color: var(--muted);
+    }
+    .pill.good { color: #9ef1b6; border-color: rgba(34, 197, 94, 0.45); background: rgba(34, 197, 94, 0.1); }
+    .muted { color: var(--muted); }
+    .stop-num {
+      background: #3a74e8; color: #fff; border-radius: 50%; width: 24px; height: 24px;
+      display: grid; place-items: center; font-size: 12px; font-weight: 700;
+      border: 2px solid #fff; box-shadow: 0 2px 8px rgba(0,0,0,0.5);
+    }
+    .endpoint {
+      width: 16px; height: 16px; border-radius: 50%; border: 3px solid #fff;
+      box-shadow: 0 2px 8px rgba(0,0,0,0.5);
+    }
+    footer { color: var(--muted); font-size: 12px; text-align: center; padding: 24px; }
+    @media print { header.site, form, .noprint { display: none !important; } body { background: #fff; color: #000; } }
+  </style>
+  {% block extra_head %}{% endblock %}
+  {{ map_config|json_script:"map-config" }}
+</head>
+<body>
+  <header class="site">
+    <div>
+      <h1>US Route Fuel Optimizer</h1>
+      <div class="tag">500-mile range · 10 mpg · cheapest legal fuel stops</div>
+    </div>
+    <nav>
+      <a href="{% url 'routing:demo' %}">Planner</a>
+      <a href="/api/docs/">API docs</a>
+      <a href="/api/v1/health/">Health</a>
+    </nav>
+  </header>
+  <main>{% block content %}{% endblock %}</main>
+  <footer>Local assessment build · routing by OSRM · prices from the supplied OPIS CSV · basemap © Esri, HERE, Garmin, © OpenStreetMap contributors</footer>
+  {% block extra_scripts %}{% endblock %}
+</body>
+</html>
