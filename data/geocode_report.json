@@ -1,0 +1,14 @@
+{
+  "source_csv_rows_us": 7531,
+  "unique_stations": 6626,
+  "unmatched": [],
+  "geocode_sources": {
+    "geonames": 6614,
+    "manual": 12
+  },
+  "places_index_rows": 183581,
+  "zip_index_rows": 40977,
+  "price_aggregation": "median",
+  "price_min": 2.68733333,
+  "price_max": 6.399
+}
