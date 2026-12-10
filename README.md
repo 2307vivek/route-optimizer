@@ -8,9 +8,65 @@ route, and returns the **cost-optimal fuel stops** for a vehicle with a
   configurable)
 - Free, keyless routing via the public OSRM demo server
 - One routing request per unique trip, then served from a Redis cache
-- Local development only: PostgreSQL + Redis, no Docker, no cloud services
+- One-command Docker Compose stack (Django + PostGIS + Redis)
 
-## Quick start
+## Run with Docker
+
+Prerequisites: Docker 29+ with Compose (Docker Desktop on Windows or macOS).
+
+```powershell
+docker compose up --build
+```
+
+Open <http://127.0.0.1:8000/>. Compose starts:
+
+| Service | Image | Purpose |
+| --- | --- | --- |
+| `web` | built from `Dockerfile` | Gunicorn + WhiteNoise, port 8000 |
+| `db` | `postgis/postgis:17-3.7` | stations + geocode cache |
+| `redis` | `redis:7-alpine` | route plans, with AOF persistence |
+
+On startup the `web` container waits for PostgreSQL and Redis, applies
+migrations, imports `data/stations_us.csv.gz` (an idempotent upsert, so it is
+safe on every boot), and then runs Gunicorn. Static files are collected during
+the image build and served by WhiteNoise, so no separate web server is needed.
+OSRM, Nominatim and map tiles are still external internet services.
+
+Compose deliberately overrides `DB_HOST` and `REDIS_URL` with the service names,
+so the `127.0.0.1` values in a local `.env` never leak into containers. Other
+settings can be overridden with environment variables or the existing `.env`
+file, for example:
+
+```powershell
+$env:DJANGO_SECRET_KEY = "replace-me"
+$env:DJANGO_ALLOWED_HOSTS = "localhost,127.0.0.1,demo.example.com"
+$env:DJANGO_CSRF_TRUSTED_ORIGINS = "https://demo.example.com"
+docker compose up --build -d
+```
+
+Volumes:
+
+- `pgdata` keeps PostgreSQL data across `docker compose down` / `up`.
+- `redisdata` keeps the Redis AOF, so stored plan URLs survive restarts and
+  redeploys. `docker compose down -v` wipes both volumes and forces a clean
+  bootstrap.
+
+Useful commands:
+
+```powershell
+docker compose logs -f web
+docker compose exec web python manage.py check
+docker compose exec web python -m pytest
+docker compose exec redis redis-cli keys 'route:*'
+docker compose down      # stop containers, keep volumes
+docker compose down -v   # stop and delete database + Redis data
+```
+
+The image includes the test dependencies, so `pytest` can run inside the `web`
+container. The PostgreSQL role created by the image is a superuser, which lets
+the tests create their PostGIS test database.
+
+## Run locally
 
 Prerequisites: Python 3.15+, PostgreSQL 19 with the **PostGIS** extension, and
 Redis 7+ (or a compatible server such as Memurai). All running locally.
@@ -228,11 +284,13 @@ GeoNames, 12 curated), prices from $2.687 to $6.399/gal.
   the exact gap instead of inventing stations.
 - The public OSRM demo server is rate-limited and not an SLA-backed service.
   Plans are cached aggressively; retries are limited to one transient failure.
-- **Plans are ephemeral.** Redis is the only store for route plans. A Redis
-  restart, eviction, or `FLUSHDB` drops cached plans, so old
-  `/api/v1/routes/{id}/` links return 404. Plans are recomputed on demand; there
-  is no database backup of them. An expired plan explains itself for a 7-day
-  grace period (`ROUTE_EXPIRED_GRACE_DAYS`), then becomes a 404.
+- **Plans are ephemeral in Redis.** A Redis restart, eviction, or `FLUSHDB`
+  drops cached plans, so old `/api/v1/routes/{id}/` links return 404. Compose
+  enables Redis AOF plus a named volume, so plans survive normal container
+  restarts and redeploys; `docker compose down -v` removes them. Plans are
+  recomputed on demand; there is no database backup of them. An expired plan
+  explains itself for a 7-day grace period (`ROUTE_EXPIRED_GRACE_DAYS`), then
+  becomes a 404.
 - **Basemap tiles:** `tile.openstreetmap.org` sometimes blocks apps it considers
   non-compliant (the browser shows "Access blocked"), and CARTO's public basemap
   now requires an API key. The default is Esri's keyless World Street Map with
@@ -277,7 +335,11 @@ routing/
   management/commands/import_stations.py
   tests/                pytest suite
 scripts/build_station_data.py
+scripts/docker-entrypoint.sh  Wait for services, migrate, seed, start Gunicorn
 templates/routing/      Demo, full-screen map and expired-plan pages
 static/routing/map.js   Shared Leaflet rendering
 data/                   Committed station/place/ZIP fixtures
+Dockerfile              Gunicorn + WhiteNoise image
+docker-compose.yml      Django + PostGIS + Redis stack
+gunicorn.conf.py        Worker/bind/timeout settings (env-driven)
 ```
